@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# OS-generated files
+.DS_Store
+.DS_Store?
+._*
+.Spotlight-V100
+.Trashes
+ehthumbs.db
+Thumbs.db
+
+# Tmp files
+*.tmp
+*.swp
+*~
+
+# IDE / Editor specific
+.vscode/
+.idea/
+
+# Results and summaries
+mctuner_results/
+tuning_summaries/

@@ -1,238 +1,535 @@
+
+"""
+This module implements the knowledge-driven knob selection process using a
+Mixture of Experts (MoE) model powered by a Large Language Model (LLM).
+"""
 import os
-import textwrap
 import json
-import pandas as pd
-from configparser import ConfigParser
-import threading
+import logging
+from typing import List, Tuple, Dict, Any
+
 from .gpt import GPT
-import time
-from config_recommender.workload_runner import BenchbaseRunner
-import re
+from . import constants
+from . import prompts
+from . import knowledge
 
-def knob_selection(guest_request, task_description, workload, K):
-    summary_path = os.path.join("/root/mctuner", workload)
-    if not os.path.exists(summary_path):
-        os.makedirs(summary_path)
-    knowledge_pre = KGPre(summary_path = summary_path, guest_request=guest_request, task_description=task_description, api_key="api_key", api_base = "api_base", model="gpt-4o-mini")
-    target_knobs_path = f"/root/mctuner/knob_selection/knowledge_collection/postgres/target_knobs.txt"
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-    with open(target_knobs_path, 'r') as file:
-        lines = file.readlines()
-        target_knobs = [line.strip() for line in lines]
-    knob_infos = {}
-    for knob in target_knobs:
-        ## 需要获取 knob 的单位
-        knob_info = knowledge_pre.prepare(knob, guest_request, task_description)
-        knob_infos[knob] = knob_info
-    file_name = "summary_knobs.json"
-    knob_purpose_path = os.path.join(summary_path, file_name)
-    with open(knob_purpose_path, 'w', encoding='utf-8') as file:
-        json.dump(knob_infos, file, indent=4)
-    knob_names, knob_lbs, knob_ubs = get_top_n_knobs(knob_infos, K)
-    latency, throughput = knowledge_pre.get_latency_and_throughput()
-    return latency, throughput, knob_names, knob_lbs, knob_ubs
-    
-def get_top_n_knobs(knob_dict, n):
-    # 根据 score 对字典元素进行降序排序
-    sorted_items = sorted(knob_dict.items(), key=lambda item: item[1]["score"], reverse=True)
 
-    # 取前 n 个元素
-    top_n_items = sorted_items[:n]
+class KnowledgePreprocessor(GPT):
+    """
+    Prepares and synthesizes knowledge about database knobs to find the most relevant ones.
 
-    # 初始化三个数组
-    knob_names = []
-    knob_lbs = []
-    knob_ubs = []
+    This class orchestrates a multi-step process:
+    - Gathers knob information from a pre-built knowledge base.
+    - Implements a Mixture of Experts (MoE) model to score knobs from various perspectives.
+    - Determines the optimal tuning objective (latency vs. throughput) based on the workload.
+    """
+    def __init__(self, summary_path: str, guest_request: str, task_description: str,
+                 api_base: str, api_key: str, model: str = "gpt-4o-mini"):
+        """
+        Initializes the KnowledgePreprocessor.
 
-    # 遍历前 n 个元素，填充三个数组
-    for knob_name, knob_info in top_n_items:
-        knob_names.append(knob_name)
-        knob_lbs.append(knob_info["knob_lb"])
-        knob_ubs.append(knob_info["knob_ub"])
-
-    return knob_names, knob_lbs, knob_ubs
-    
-class KGPre(GPT):
-    def __init__(self, summary_path, guest_request, task_description, api_base, api_key, model=GPT.__init__.__defaults__[0]):
-        super().__init__(api_base, api_key, model=model)
+        Args:
+            summary_path: Path to store the generated summaries and reports.
+            guest_request: User's high-level tuning goal (e.g., "reduce latency").
+            task_description: Detailed description of the workload and environment.
+            api_base: The base URL for the LLM API.
+            api_key: The API key for the LLM.
+            model: The LLM model to use.
+        """
+        super().__init__(api_base, api_key, model)
         self.summary_path = summary_path
         self.guest_request = guest_request
         self.task_description = task_description
-        # self.db_description = db_description
-        self.knob_path = f"/root/mctuner/knob_selection/knowledge_collection/postgres"
-        self.knob_num = 0
-        self._define_path()
-        self.latency = 0.1
-        self.throughput = 0
-    def get_latency_and_throughput(self):
-        return self.latency, self.throughput
-
-    def _define_path(self):
-        self.system_view_path = f"/root/mctuner/knob_selection/knowledge_collection/postgres/knob_info/system_view.json"
-        self.gpt_path = f"/root/mctuner/knob_selection/knowledge_collection/postgres/knowledge_sources/gpt"
-        self.web_path = f"/root/mctuner/knob_selection/knowledge_collection/postgres/knowledge_sources/web"
-        self.manual_path = f"/root/mctuner/knob_selection/knowledge_collection/postgres/knowledge_sources/manual"
-        self.official_path = f"/root/mctuner/knob_selection/knowledge_collection/postgres/knob_info/official_document.json"
-
-    def get_suggestions_from_gpt(self, knob_name):
-        suggestions_prompt = textwrap.dedent(f"""
-            There are many useful manuals to guide the knob tuning process. For knob '{knob_name}' in postgres, summerize the way to set the value for it in a sentence. This sentence should be associated with concrete numbers as more detailed information if needed.
-        """)
-        suggestions = self.get_GPT_response_json(suggestions_prompt)
-        return suggestions
-    def get_suggestions_from_manual(self, knob_name):
-        if  not os.path.exists(f"/root/mctuner/knob_selection/knowledge_collection/postgres/knob_info/official_document.json"):
-            return None
-
-        with open(self.official_path, 'r') as json_file:
-            data = json.load(json_file)
-        knob_list = data["params"]
-        description = None
-        for knob in knob_list:
-            if knob["name"] == knob_name:
-                description =  self.remove_html_tags(knob["description"])
-        if description:
-            summerize_prompt = textwrap.dedent(f"""
-                Summerize the description for knob '{knob_name}' in a sentence. This sentence should be associated with concrete numbers as more detailed information if needed.
-                DESCRIPTION:
-                {description}
-                SENTECNCE:
-            """)
-            answer = self.get_GPT_response_json(summerize_prompt)
-            return answer
-        else:
-            return None
-    def prepare_knowledge(self, knob_name):
-        knowledge_path = os.path.join(self.knob_path, "knowledge_sources")
-        file_name = f"{knob_name}.txt"
-    
-        if file_name not in os.listdir(os.path.join(knowledge_path, "gpt")):
-            print(f"Preparing knowledge from gpt for knob: {knob_name}")
-            gpt_suggestions = self.get_suggestions_from_gpt(knob_name)
-            with open(os.path.join(knowledge_path, "gpt", file_name), "w") as file:
-                file.write(gpt_suggestions)
-        if file_name not in os.listdir(os.path.join(knowledge_path, "manual")):
-            print(f"Preparing knowledge from manual for knob: {knob_name}")
-            manual_suggestions = self.get_suggestions_from_manual(knob_name)
-            if manual_suggestions:
-                with open(os.path.join(knowledge_path, "manual", file_name), "w") as file:
-                    file.write(manual_suggestions)
-    def prune_contradiction(self, gpt_suggestion, web_suggestion, manual_suggestion):
-        prompt = textwrap.dedent(f"""
-        I will give you three suggestions for tuning a knob of postgres. Your job is to find contradictions between the given suggestions. If there is contradictory information between certain suggestions, especially the contradictions of values, keep the information provided by the higher-priority suggestion and only remove the contradictory information provided by the lower-priority suggestion. Do not remove the other information. The priority is defined in sequence as "manual_suggestion, web_suggestion, gpt_suggestion" from higher to lower. So manual_suggestion should not be changed. If there is contradiction within the same suggestion, keep it.  Try to make your summary encapsulates information from the three suggestions as much as possible except from the contradictory parts.    
         
-        gpt_suggestion:  {gpt_suggestion}
-        web_suggestion:  {web_suggestion}
-        manual_suggestion: {manual_suggestion}
-                                 
-        Now let's think step by step, and give me the result in legal json format.:
-            {{
-                "gpt_suggestion": null,  // if the original provided suggestion is empty, return null, else return the corresponding answer.
-                "web_suggestion": null,  // if the original provided suggestion is empty, return null, else return the corresponding answer.
-                "manual_suggestion": null // if the original provided suggestion is empty, return null, else return the origional manual_suggestion.
-            }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        gpt_suggestion = answer['gpt_suggestion']
-        web_suggestion = answer['web_suggestion']
-        manual_suggestion = answer['manual_suggestion']
+        # Tuning objective weights
+        self.latency_weight = 0.5
+        self.throughput_weight = 0.5
+
+        # Ensure summary path exists
+        os.makedirs(self.summary_path, exist_ok=True)
+        logging.info(f"KnowledgePreprocessor initialized. Summaries will be saved to {self.summary_path}")
+
+    def _run_expert_evaluation(self, expert_name: str, prompt: str) -> Dict[str, Any]:
+        """Runs a specific expert's evaluation prompt and saves the result."""
+        logging.info(f"Running evaluation for {expert_name}...")
+        response = self.get_gpt_response_json(prompt)
         
-        return gpt_suggestion, web_suggestion, manual_suggestion
-    
-    def router(self, knob_name, official_doc, gpt_suggestion, web_suggestion, guest_request, task_description, knob_unit):
-        if self.latency == 1 and self.throughput == 0:
-            print(f"Weight allocation for tuning purposes" )
-            prompt = textwrap.dedent(f"""
-                I will provide you with a description of the current workload. Based on the workload characteristics, estimate the relative importance (weights) of latency and throughput in this scenario. The sum of the two weights must equal 1.
-
-                Step 1: Analyze the "GUEST_REQUEST" and identify whether it corresponds to an OLTP (Online Transaction Processing), OLAP (Online Analytical Processing), or a hybrid scenario.
-
-                Step 2: Assign weights to:
-                    - Latency
-                    - Throughput
-
-                Step 3: Use the following rules:
-                - If the workload is OLAP, set Latency = 1 and Throughput = 0.
-                - If the workload is OLTP, set Latency = 0 and Throughput = 1.
-                - If the workload is a HTAP or unclear, assign weights proportionally based on the described characteristics.
-
-                Step 4: Provide a brief explanation for the weight assignment.
-
-                "GUEST_REQUEST":
-                {{
-                    guest_request: {guest_request}
-                    task_description: {task_description}
-                }}
-
-                Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
-
-                {{
-                    "Metrics": {{
-                        "Latency": 0.0,
-                        "Throughput": 0.0,
-                    }},
-                    "reason": null
-                }}
-            """    
-            )
-            answer = self.get_GPT_response_json(prompt)
+        # Log the expert's reasoning for traceability
+        report = self._format_expert_report(expert_name, response)
+        with open(self.knob_summary_path, 'a', encoding='utf-8') as f:
+            f.write(report)
             
-            self.latency = answer['Metrics']['Latency']
-            self.throughput = answer['Metrics']['Throughput']
-            report = [
-                "===== Tuning Analysis Report =====",
-                "Metrics:",
-                f"Latency:   {self.latency}",
-                f"Throughput: {self.throughput}",
-                "Reason:",
-                f"{answer['reason']}",
-                "=" * 30 # 自动生成等长分隔线
-            ]
-            knob_purpose_path = os.path.join(self.summary_path, "purpose.txt")
-            with open(knob_purpose_path, 'a', encoding='utf-8') as file:
-                file.write('\n'.join(report))         
-                                     
-        prompt = textwrap.dedent(f"""
-            I will provide you with information about a knob and its function in JSON format. Your task is to determine which Experts the knob should be routed to and assign appropriate weights to each, ensuring that the total sum equals 1. You should also try to infer the tuning range of the knob if possible.
+        return response
 
-            Step 1: Analyze the "KNOB_INFO" and "GUEST_REQUEST", which contain the knob's name and description, to understand its impact on different database components.
+    def _format_expert_report(self, expert_name: str, data: Dict[str, Any]) -> str:
+        """Formats a readable report from an expert's evaluation."""
+        score = data.get('score', 'N/A')
+        reason = data.get('reason', 'No reason provided.')
+        return (
+            f"--- {expert_name} Evaluation ---\n"
+            f"Score: {score}/100\n"
+            f"Reason: {reason}\n"
+            f"{'-'*30}\n\n"
+        )
 
-            Step 2: Based on its function, determine the relevant Experts from the following list:
-            - Access Control;
-            - Query Optimizer;
-            - Query Executor;
-            - Background Processes;
-            - CPU;
-            - Memory;
-            - Disk.
+    def mixture_of_experts(self, knob_name: str, official_doc: str, gpt_suggestion: str,
+                           web_suggestion: str, unit: str) -> Dict[str, Any]:
+        """
+        Orchestrates the Mixture of Experts (MoE) evaluation for a single knob.
 
-            Step 3: Assign appropriate weights to each selected Expert, ensuring:
-            - The sum of all weights equals 1.
-            - If the knob has no or minor impact on an Expert, assign it a weight of 0.
-            - The distribution of weights should reflect the actual influence of the knob, not uniform allocation.
+        This method first uses a "router" prompt to determine which experts are
+        relevant to the knob. Then, it invokes only the relevant expert prompts
+        to score the knob. The final score is a weighted average of the expert scores.
 
-            Step 4: For each selected Expert, provide a brief reasoning (one or two sentences) explaining why the knob affects that Expert.
+        Args:
+            knob_name: The name of the knob being evaluated.
+            official_doc: Description from the official documentation.
+            gpt_suggestion: Summary generated by a general-purpose GPT prompt.
+            web_suggestion: Information scraped from the web.
+            unit: The unit of the knob's value (e.g., 'ms', 'kB').
 
-            Step 5: Try to infer the tuning range of the knob. Output the estimated lower_bound and upper_bound. If the range cannot be inferred from the description, return null for both.
+        Returns:
+            A dictionary containing the final weighted score and the inferred tuning range.
+        """
+        logging.info(f"Starting Mixture of Experts evaluation for knob: {knob_name}")
+        
+        # 1. Determine the tuning objective (run only once)
+        if not hasattr(self, '_objective_determined'):
+            self._determine_tuning_objective()
+            self._objective_determined = True
 
-            "KNOB_INFO": 
+        # 2. Router: Determine expert relevance and weights
+        router_prompt = prompts.create_router_prompt(
+            knob_name, official_doc, gpt_suggestion, web_suggestion, unit,
+            self.guest_request, self.task_description
+        )
+        router_response = self.get_gpt_response_json(router_prompt)
+        
+        if not router_response:
+            logging.error(f"Router prompt failed for knob {knob_name}. Aborting MoE.")
+            return {"score": 0, "knob_lb": None, "knob_ub": None}
+
+        expert_weights = router_response.get("routes", {})
+        inferred_range = router_response.get("range", {})
+        
+        # 3. Invoke relevant experts and calculate weighted score
+        total_score = 0.0
+        expert_prompts = prompts.create_expert_prompts(
+            knob_name, official_doc, gpt_suggestion, web_suggestion,
+            self.guest_request, self.task_description
+        )
+
+        for expert_name, weight in expert_weights.items():
+            if weight > 0 and expert_name in expert_prompts:
+                expert_response = self._run_expert_evaluation(expert_name, expert_prompts[expert_name])
+                expert_score = expert_response.get("score", 0)
+                total_score += weight * expert_score
+            else:
+                logging.debug(f"Skipping {expert_name} (weight={weight}).")
+
+        logging.info(f"Final weighted score for {knob_name}: {total_score:.2f}")
+        
+        return {
+            "score": total_score,
+            "knob_lb": inferred_range.get("Lower Bound"),
+            "knob_ub": inferred_range.get("Upper Bound"),
+        }
+
+    def process_knob(self, knob_name: str) -> Dict[str, Any]:
+        """
+        Processes a single knob to generate its final score and tuning range.
+
+        This involves gathering knowledge, running the MoE evaluation, and saving the result.
+
+        Args:
+            knob_name: The name of the knob to process.
+
+        Returns:
+            A dictionary with the knob's final score and inferred bounds.
+        """
+        logging.info(f"Processing knob: {knob_name}")
+        self.knob_summary_path = os.path.join(self.summary_path, f"{knob_name}_summary.txt")
+
+        # Gather knowledge from various sources
+        official_doc = knowledge.get_official_doc_description(knob_name, self)
+        gpt_suggestion = knowledge.get_knob_info_from_source(knob_name, "gpt")
+        web_suggestion = knowledge.get_knob_info_from_source(knob_name, "web")
+        
+        # Get knob metadata (unit, type)
+        unit, _ = knowledge.get_knob_metadata(knob_name)
+
+        # Run the MoE evaluation
+        knob_info = self.mixture_of_experts(knob_name, official_doc, gpt_suggestion, web_suggestion, unit)
+
+        # Save the final result for this knob
+        with open(os.path.join(self.summary_path, f"{knob_name}_final.json"), 'w', encoding='utf-8') as f:
+            json.dump(knob_info, f, indent=4)
+            
+        return knob_info
+
+    def _determine_tuning_objective(self):
+        """
+        Uses the LLM to decide the weights for latency vs. throughput based on the
+        user's request and workload description.
+        """
+        logging.info("Determining tuning objective (latency vs. throughput)...")
+        prompt = prompts.create_objective_prompt(self.guest_request, self.task_description)
+        response = self.get_gpt_response_json(prompt)
+        
+        if response and "Metrics" in response:
+            self.latency_weight = response["Metrics"].get("Latency", 0.5)
+            self.throughput_weight = response["Metrics"].get("Throughput", 0.5)
+            logging.info(f"Tuning objective set: Latency Weight={self.latency_weight}, Throughput Weight={self.throughput_weight}")
+        else:
+            logging.warning("Failed to determine tuning objective. Using default weights (0.5/0.5).")
+
+
+def select_knobs(guest_request: str, task_description: str, workload: str, k: int,
+                 api_base: str, api_key: str) -> Tuple[float, float, List[str], List[Any], List[Any]]:
+    """
+    The main function to select the top-k most relevant knobs for tuning.
+
+    Args:
+        guest_request: The user's high-level tuning goal.
+        task_description: A detailed description of the workload.
+        workload: The name of the benchmark workload (e.g., "tpch").
+        k: The number of top knobs to select.
+        api_base: The base URL for the LLM API.
+        api_key: The API key for the LLM.
+
+    Returns:
+        A tuple containing:
+        - The weight for the latency objective.
+        - The weight for the throughput objective.
+        - A list of the top-k knob names.
+        - A list of their inferred lower bounds.
+        - A list of their inferred upper bounds.
+    """
+    summary_path = os.path.join("/root/mctuner", "tuning_summaries", workload)
+    
+    # Initialize the knowledge preprocessor
+    kg_preprocessor = KnowledgePreprocessor(
+        summary_path=summary_path,
+        guest_request=guest_request,
+        task_description=task_description,
+        api_base=api_base,
+        api_key=api_key
+    )
+
+    # Load the list of candidate knobs
+    try:
+        with open(constants.TARGET_KNOBS_PATH, 'r', encoding='utf-8') as f:
+            target_knobs = [line.strip() for line in f.readlines()]
+    except FileNotFoundError:
+        logging.critical(f"Target knobs file not found at {constants.TARGET_KNOBS_PATH}. Aborting.")
+        return 0.5, 0.5, [], [], []
+
+    # Process each knob to get its score and range
+    knob_infos = {}
+    for knob in target_knobs:
+        knob_infos[knob] = kg_preprocessor.process_knob(knob)
+
+    # Sort knobs by score in descending order and select the top k
+    sorted_knobs = sorted(knob_infos.items(), key=lambda item: item[1]["score"], reverse=True)
+    top_k_knobs = sorted_knobs[:k]
+
+    # Extract names and bounds
+    knob_names = [knob[0] for knob in top_k_knobs]
+    knob_lbs = [knob[1]["knob_lb"] for knob in top_k_knobs]
+    knob_ubs = [knob[1]["knob_ub"] for knob in top_k_knobs]
+
+    logging.info(f"Top {k} knobs selected: {knob_names}")
+
+    return (
+        kg_preprocessor.latency_weight,
+        kg_preprocessor.throughput_weight,
+        knob_names,
+        knob_lbs,
+        knob_ubs
+    )
+
+import os
+import textwrap
+import json
+import logging
+from typing import List, Tuple, Dict, Any
+
+from .gpt import GPT
+
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+# --- Constants ---
+# Define paths to prevent hardcoding and improve maintainability
+KNOB_COLLECTION_BASE_PATH = "/root/mctuner/knob_selection/knowledge_collection/postgres"
+TARGET_KNOBS_PATH = os.path.join(KNOB_COLLECTION_BASE_PATH, "target_knobs.txt")
+KNOB_INFO_PATH = os.path.join(KNOB_COLLECTION_BASE_PATH, "knob_info")
+KNOWLEDGE_SOURCES_PATH = os.path.join(KNOB_COLLECTION_BASE_PATH, "knowledge_sources")
+
+class KnowledgePreprocessor(GPT):
+    """
+    Prepares and synthesizes knowledge about database knobs from multiple sources.
+
+    This class inherits from the GPT client and orchestrates a multi-step process
+    to gather, refine, and score database knobs to identify the most relevant ones
+    for a given tuning task. It uses a Mixture of Experts (MoE) approach where
+    different "expert" prompts evaluate a knob from various perspectives (e.g.,
+    Memory, CPU, I/O).
+
+    Key Responsibilities:
+    - Gathers knob information from pre-existing files (manual, web, GPT-generated).
+    - Generates new knowledge using an LLM if it's missing.
+    - Implements a Mixture of Experts (MoE) model to score knobs based on their
+      relevance to different database components.
+    - Determines the optimal tuning objective (latency vs. throughput) based on the workload.
+    """
+    def __init__(self, summary_path: str, guest_request: str, task_description: str,
+                 api_base: str, api_key: str, model: str = "gpt-4o-mini"):
+        """
+        Initializes the KnowledgePreprocessor.
+
+        Args:
+            summary_path: Path to store the generated summaries and reports.
+            guest_request: User's high-level tuning goal (e.g., "reduce latency").
+            task_description: Detailed description of the workload and environment.
+            api_base: The base URL for the LLM API.
+            api_key: The API key for the LLM.
+            model: The LLM model to use.
+        """
+        super().__init__(api_base, api_key, model)
+        self.summary_path = summary_path
+        self.guest_request = guest_request
+        self.task_description = task_description
+        
+        # Tuning objective weights
+        self.latency_weight = 0.5
+        self.throughput_weight = 0.5
+
+        # Ensure summary path exists
+        os.makedirs(self.summary_path, exist_ok=True)
+        logging.info(f"KnowledgePreprocessor initialized. Summaries will be saved to {self.summary_path}")
+
+    def _get_knob_info_from_file(self, knob_name: str, source: str) -> str:
+        """Safely reads knowledge content for a knob from a specific source file."""
+        file_path = os.path.join(KNOWLEDGE_SOURCES_PATH, source, f"{knob_name}.txt")
+        try:
+            with open(file_path, 'r', encoding='utf-8') as f:
+                return f.read().strip()
+        except FileNotFoundError:
+            return ""
+        except Exception as e:
+            logging.warning(f"Could not read {file_path}: {e}")
+            return ""
+
+    def _get_official_doc_description(self, knob_name: str) -> str:
+        """Extracts a knob's description from the official documentation JSON file."""
+        official_doc_path = os.path.join(KNOB_INFO_PATH, "official_document.json")
+        try:
+            with open(official_doc_path, 'r', encoding='utf-8') as f:
+                data = json.load(f)
+            
+            for knob_data in data.get("params", []):
+                if knob_data.get("name") == knob_name:
+                    return self.remove_html_tags(knob_data.get("description", ""))
+            return ""
+        except (FileNotFoundError, json.JSONDecodeError) as e:
+            logging.error(f"Could not load or parse official documentation: {e}")
+            return ""
+
+    def _run_expert_evaluation(self, expert_name: str, prompt: str) -> Dict[str, Any]:
+        """Runs a specific expert's evaluation prompt and saves the result."""
+        logging.info(f"Running evaluation for {expert_name}...")
+        response = self.get_gpt_response_json(prompt)
+        
+        # Log the expert's reasoning for traceability
+        report = self._format_expert_report(expert_name, response)
+        with open(self.knob_summary_path, 'a', encoding='utf-8') as f:
+            f.write(report)
+            
+        return response
+
+    def _format_expert_report(self, expert_name: str, data: Dict[str, Any]) -> str:
+        """Formats a readable report from an expert's evaluation."""
+        score = data.get('score', 'N/A')
+        reason = data.get('reason', 'No reason provided.')
+        return (
+            f"--- {expert_name} Evaluation ---\n"
+            f"Score: {score}/100\n"
+            f"Reason: {reason}\n"
+            f"{'-'*30}\n\n"
+        )
+
+    def mixture_of_experts(self, knob_name: str, official_doc: str, gpt_suggestion: str,
+                           web_suggestion: str, unit: str) -> Dict[str, Any]:
+        """
+        Orchestrates the Mixture of Experts (MoE) evaluation for a single knob.
+
+        This method first uses a "router" prompt to determine which experts are
+        relevant to the knob. Then, it invokes only the relevant expert prompts
+        to score the knob from different perspectives. The final score is a
+        weighted average of the individual expert scores.
+
+        Args:
+            knob_name: The name of the knob being evaluated.
+            official_doc: Description from the official documentation.
+            gpt_suggestion: Summary generated by a general-purpose GPT prompt.
+            web_suggestion: Information scraped from the web.
+            unit: The unit of the knob's value (e.g., 'ms', 'kB').
+
+        Returns:
+            A dictionary containing the final weighted score and the inferred tuning range.
+        """
+        logging.info(f"Starting Mixture of Experts evaluation for knob: {knob_name}")
+        
+        # 1. Determine the tuning objective (run only once)
+        if not hasattr(self, '_objective_determined'):
+            self._determine_tuning_objective()
+            self._objective_determined = True
+
+        # 2. Router: Determine expert relevance and weights
+        router_prompt = self._create_router_prompt(knob_name, official_doc, gpt_suggestion, web_suggestion, unit)
+        router_response = self.get_gpt_response_json(router_prompt)
+        
+        if not router_response:
+            logging.error(f"Router prompt failed for knob {knob_name}. Aborting MoE.")
+            return {"score": 0, "knob_lb": None, "knob_ub": None}
+
+        expert_weights = router_response.get("routes", {})
+        inferred_range = router_response.get("range", {})
+        
+        # 3. Invoke relevant experts and calculate weighted score
+        total_score = 0.0
+        expert_prompts = self._create_expert_prompts(knob_name, official_doc, gpt_suggestion, web_suggestion)
+
+        for expert_name, weight in expert_weights.items():
+            if weight > 0 and expert_name in expert_prompts:
+                expert_response = self._run_expert_evaluation(expert_name, expert_prompts[expert_name])
+                expert_score = expert_response.get("score", 0)
+                total_score += weight * expert_score
+            else:
+                logging.debug(f"Skipping {expert_name} (weight={weight}).")
+
+        logging.info(f"Final weighted score for {knob_name}: {total_score:.2f}")
+        
+        return {
+            "score": total_score,
+            "knob_lb": inferred_range.get("Lower Bound"),
+            "knob_ub": inferred_range.get("Upper Bound"),
+        }
+
+    def process_knob(self, knob_name: str) -> Dict[str, Any]:
+        """
+        Processes a single knob to generate its final score and tuning range.
+
+        This involves:
+        - Defining the path for the knob's summary file.
+        - Gathering knowledge from all available sources.
+        - Running the Mixture of Experts evaluation.
+        - Saving the final consolidated information.
+
+        Args:
+            knob_name: The name of the knob to process.
+
+        Returns:
+            A dictionary with the knob's final score and inferred bounds.
+        """
+        logging.info(f"Processing knob: {knob_name}")
+        self.knob_summary_path = os.path.join(self.summary_path, f"{knob_name}_summary.txt")
+
+        # Gather knowledge from various sources
+        official_doc = self._get_official_doc_description(knob_name)
+        gpt_suggestion = self._get_knob_info_from_file(knob_name, "gpt")
+        web_suggestion = self._get_knob_info_from_file(knob_name, "web")
+        
+        # Get knob metadata (unit, type)
+        unit, _ = self._get_knob_metadata(knob_name)
+
+        # Run the MoE evaluation
+        knob_info = self.mixture_of_experts(knob_name, official_doc, gpt_suggestion, web_suggestion, unit)
+
+        # Save the final result for this knob
+        with open(os.path.join(self.summary_path, f"{knob_name}_final.json"), 'w', encoding='utf-8') as f:
+            json.dump(knob_info, f, indent=4)
+            
+        return knob_info
+
+    def _get_knob_metadata(self, knob_name: str) -> Tuple[str, str]:
+        """Retrieves a knob's unit and vartype from the system view file."""
+        system_view_path = os.path.join(KNOB_INFO_PATH, "system_view.json")
+        try:
+            with open(system_view_path, 'r', encoding='utf-8') as f:
+                system_view = json.load(f)
+            knob_meta = system_view.get(knob_name, {})
+            return knob_meta.get("unit"), knob_meta.get("vartype")
+        except (FileNotFoundError, json.JSONDecodeError) as e:
+            logging.warning(f"Could not load system view metadata: {e}")
+            return None, None
+
+    def _determine_tuning_objective(self):
+        """
+        Uses the LLM to decide the weights for latency vs. throughput based on the
+        user's request and workload description.
+        """
+        logging.info("Determining tuning objective (latency vs. throughput)...")
+        prompt = self._create_objective_prompt()
+        response = self.get_gpt_response_json(prompt)
+        
+        if response and "Metrics" in response:
+            self.latency_weight = response["Metrics"].get("Latency", 0.5)
+            self.throughput_weight = response["Metrics"].get("Throughput", 0.5)
+            logging.info(f"Tuning objective set: Latency Weight={self.latency_weight}, Throughput Weight={self.throughput_weight}")
+        else:
+            logging.warning("Failed to determine tuning objective. Using default weights (0.5/0.5).")
+
+    # --- Prompt Generation Methods ---
+
+    def _create_objective_prompt(self) -> str:
+        """Creates the prompt to determine the tuning objective."""
+        return textwrap.dedent(f"""
+            Analyze the user's request and task description to determine the relative importance of latency and throughput. The sum of weights must be 1.
+
+            - **OLTP (Online Transaction Processing)** workloads are latency-sensitive.
+            - **OLAP (Online Analytical Processing)** workloads are throughput-sensitive.
+            - **HTAP (Hybrid)** workloads require a balance.
+
+            **GUEST_REQUEST**: {self.guest_request}
+            **TASK_DESCRIPTION**: {self.task_description}
+
+            Provide your analysis in JSON format:
             {{
-                knob_name: {knob_name}           
-                knob_manual:{official_doc}
-                knob_gpt: {gpt_suggestion}
-                knob_web: {web_suggestion}
-                knob_unit: {knob_unit}
+                "Metrics": {{
+                    "Latency": 0.0,
+                    "Throughput": 0.0
+                }},
+                "reason": "Your reasoning here."
             }}
+        """)
 
-            "GUEST_REQUEST":
-            {{
-                guest_request: {guest_request}
-                task_description: {task_description}
-            }}
+    def _create_router_prompt(self, knob_name: str, official_doc: str, gpt_suggestion: str, web_suggestion: str, unit: str) -> str:
+        """Creates the prompt for the MoE router."""
+        return textwrap.dedent(f"""
+            As a database expert system, analyze the provided knob information and determine:
+            1.  Which expert components are relevant for tuning this knob.
+            2.  Assign weights to each expert reflecting the knob's impact (sum of weights must be 1).
+            3.  Infer the safe and effective tuning range (lower and upper bounds).
 
-            Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
+            **KNOB_INFO**:
+            - Name: {knob_name}
+            - Unit: {unit}
+            - Manual: {official_doc}
+            - GPT Summary: {gpt_suggestion}
+            - Web Info: {web_suggestion}
 
+            **GUEST_REQUEST**:
+            - Goal: {self.guest_request}
+            - Workload: {self.task_description}
+
+            **Experts**: ["Access Control", "Query Optimizer", "Query Executor", "Background Processes", "CPU", "Memory", "Disk"]
+
+            Return the result in JSON format:
             {{
                 "routes": {{
                     "Access Control": 0.0,
@@ -244,510 +541,127 @@ class KGPre(GPT):
                     "Disk": 0.0
                 }},
                 "reason": {{
-                    "Access Control": null,
-                    "Query Optimizer": null,
-                    "Query Executor": null,
-                    "Background Processes": null,
-                    "CPU": null,
-                    "Memory": null,
-                    "Disk": null
-                }}
+                    "Access Control": "Reason if relevant, else null.",
+                    "Query Optimizer": "Reason if relevant, else null.",
+                    "Query Executor": "Reason if relevant, else null.",
+                    "Background Processes": "Reason if relevant, else null.",
+                    "CPU": "Reason if relevant, else null.",
+                    "Memory": "Reason if relevant, else null.",
+                    "Disk": "Reason if relevant, else null."
+                }},
                 "range": {{
-                    "Lower Bound": null,
-                    "Upper Bound": null,
+                    "Lower Bound": "inferred_lower_bound_or_null",
+                    "Upper Bound": "inferred_upper_bound_or_null"
                 }}
             }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        with open(self.knob_summary_path, 'a', encoding='utf-8') as file:
-            file.write(self.format_router(answer))
-        return answer
-    def format_router(self, data):
-        report = [
-            "===== System Configuration Report =====",
-            "Routes:",
-        ]
-        # 处理 Routes 部分
-        for key, value in data['routes'].items():
-            report.append(f"  {key}: {value:<12}")  # 右对齐保持格式
+        """)
+
+    def _create_expert_prompts(self, knob_name: str, official_doc: str, gpt_suggestion: str, web_suggestion: str) -> Dict[str, str]:
+        """Creates a dictionary of prompts for each expert."""
+        base_prompt = textwrap.dedent(f"""
+            You are the {{expert_name}}, specializing in {{expert_domain}}.
+            Analyze the knob information below in the context of the user's request.
+
+            **KNOB_INFO**:
+            - Name: {knob_name}
+            - Manual: {official_doc}
+            - GPT Summary: {gpt_suggestion}
+            - Web Info: {web_suggestion}
+
+            **GUEST_REQUEST**:
+            - Goal: {self.guest_request}
+            - Workload: {self.task_description}
+
+            Assign a score from 1-100 based on this knob's impact on {{expert_impact}}.
+            - 1-20: Minimal/no relevance
+            - 21-50: Indirectly related
+            - 51-80: Directly related, noticeable impact
+            - 81-100: Highly relevant, critical impact
+
+            Provide your response in JSON format:
+            {{
+                "score": 0,
+                "reason": "Your clear and unbiased reason for the score."
+            }}
+        """)
         
-        # 处理 Reasoning 部分
-        report.extend([
-            "\nReasoning:",
-        ])
-        for key, value in data['reason'].items():
-            # 将 None 转换为 N/A
-            reason = value if value is not None else "N/A"
-            report.append(f"  {key}: {reason:<12}")
-        
-        # 处理 Range Limits 部分
-        report.extend([
-            "\nRange Limits:",
-        ])
-        for key, value in data['range'].items():
-            range_val = value if value is not None else "N/A"
-            report.append(f"  {key}: {range_val:<12}")
-        
-        # 添加分隔线
-        report.append("=" * 30)
-        return "\n".join(report) + "\n\n"  # 末尾添加空行分隔多次写入
-    def Access_Control_Expert_suggestion(self, knob_name, official_doc, gpt_suggestion, web_suggestion, guest_request, task_description):
-        Expert_Name = "Access Control Expert"
-        prompt = textwrap.dedent(f"""
-            You are the Access Control Expert, responsible for managing user authentication, role-based access control, and data security policies.  
-
-            Step 1: Analyze the "KNOB_INFO" and "GUEST_REQUEST". In particular:
-            - "KNOB_INFO" contains the knob's name and multi-source descriptions (manual, GPT summary, web).
-            - "GUEST_REQUEST" contains user intent (`guest_request`) and the context or goal of the task (`task_description`). 
-
-            Step 2: You are part of a team of Experts who specialize in different aspects of database performance. Be aware that other Experts will evaluate this knob based on different technical aspects:
-            - Access Control Expert → Manages authentication, role-based access, and security policies.(you)
-            - Query Optimizer Expert → Optimizes SQL queries by selecting efficient execution plans.
-            - Query Executor Expert → Handles query execution, ensuring speed and efficiency.
-            - Background Processes Expert → Manages database maintenance tasks like vacuuming and job scheduling.
-            - CPU Expert → Optimizes CPU efficiency and computational resource usage.
-            - Memory Expert → Manages memory allocation, caching, and buffer pool optimization.
-            - Disk Expert → Handles data storage, indexing, and disk I/O efficiency.
-
-            Step 3: Assign a fair and objective score (1-100) based on how much this knob impacts user authentication, security, and permissions.
-            - 1-20 → Minimal or no relevance.
-            - 21-50 → Indirectly related, minor impact.
-            - 51-80 → Directly related, noticeable impact.
-            - 81-100 → Highly relevant, critical impact.
-
-            Step 4: Provide a clear and unbiased reason for your score.  
-
-            "KNOB_INFO": 
-            {{
-                knob_name: {knob_name}           
-                knob_manual:{official_doc}
-                knob_gpt: {gpt_suggestion}
-                knob_web: {web_suggestion}
-            }}
-
-            "GUEST_REQUEST":
-            {{
-                guest_request: {guest_request}
-                task_description: {task_description}
-            }}
-            
-            Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
-            {{
-            "score": 0,
-            "reason": null //Fair and justified explanation for the score.
-            }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        
-        with open(self.knob_summary_path, 'a', encoding='utf-8') as file:
-            file.write(self.beautify_expert_info(Expert_Name, answer) + '\n\n')
-        return answer
-    def Query_Optimizer_Expert_suggestion(self, knob_name, official_doc, gpt_suggestion, web_suggestion, guest_request, task_description):
-        Expert_Name = "Query Optimizer Expert"
-        prompt = textwrap.dedent(f"""
-            You are the Query Optimizer Expert, responsible for optimizing SQL queries by selecting the most efficient execution plan.  
-
-            Step 1: Analyze the "KNOB_INFO" and "GUEST_REQUEST". In particular:
-            - "KNOB_INFO" contains the knob's name and multi-source descriptions (manual, GPT summary, web).
-            - "GUEST_REQUEST" contains user intent (`guest_request`) and the context or goal of the task (`task_description`). 
-
-            Step 2: You are part of a team of Experts who specialize in different aspects of database performance. Be aware that other Experts will evaluate this knob based on different technical aspects:
-            - Access Control Expert → Manages authentication, role-based access, and security policies.
-            - Query Optimizer Expert → Optimizes SQL queries by selecting efficient execution plans. (you)
-            - Query Executor Expert → Handles query execution, ensuring speed and efficiency.
-            - Background Processes Expert → Manages database maintenance tasks like vacuuming and job scheduling.
-            - CPU Expert → Optimizes CPU efficiency and computational resource usage.
-            - Memory Expert → Manages memory allocation, caching, and buffer pool optimization.
-            - Disk Expert → Handles data storage, indexing, and disk I/O efficiency.
-
-            Step 3: Assign a fair and objective score (1-100) based on how much this knob influences query planning and execution efficiency.  
-            - 1-20 → Minimal or no relevance.
-            - 21-50 → Indirectly related, minor impact.
-            - 51-80 → Directly related, noticeable impact.
-            - 81-100 → Highly relevant, critical impact.
-
-            Step 4: Provide a clear and unbiased reason for your score.  
-
-            "KNOB_INFO": 
-            {{
-                knob_name: {knob_name}           
-                knob_manual:{official_doc}
-                knob_gpt: {gpt_suggestion}
-                knob_web: {web_suggestion}
-            }}
-
-            "GUEST_REQUEST":
-            {{
-                guest_request: {guest_request}
-                task_description: {task_description}
-            }}
-            
-            Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
-            {{
-            "score": 0,
-            "reason": null //Fair and justified explanation for the score.
-            }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        
-        with open(self.knob_summary_path, 'a', encoding='utf-8') as file:
-            file.write(self.beautify_expert_info(Expert_Name, answer) + '\n\n')
-        return answer
-    def Query_Executor_Expert_suggestion(self, knob_name, official_doc, gpt_suggestion, web_suggestion, guest_request, task_description):
-        Expert_Name = "Query Executor Expert"
-        prompt = textwrap.dedent(f"""
-            You are the Query Executor Expert, responsible for efficiently executing query plans.  
-
-            Step 1: Analyze the "KNOB_INFO" and "GUEST_REQUEST". In particular:
-            - "KNOB_INFO" contains the knob's name and multi-source descriptions (manual, GPT summary, web).
-            - "GUEST_REQUEST" contains user intent (`guest_request`) and the context or goal of the task (`task_description`). 
-
-            Step 2: You are part of a team of Experts who specialize in different aspects of database performance. Be aware that other Experts will evaluate this knob based on different technical aspects:
-            - Access Control Expert → Manages authentication, role-based access, and security policies.
-            - Query Optimizer Expert → Optimizes SQL queries by selecting efficient execution plans. 
-            - Query Executor Expert → Handles query execution, ensuring speed and efficiency. (you)
-            - Background Processes Expert → Manages database maintenance tasks like vacuuming and job scheduling.
-            - CPU Expert → Optimizes CPU efficiency and computational resource usage.
-            - Memory Expert → Manages memory allocation, caching, and buffer pool optimization.
-            - Disk Expert → Handles data storage, indexing, and disk I/O efficiency.
-
-            Step 3: Assign a fair and objective score (1-100) based on how much this knob impacts query execution speed and performance.
-            - 1-20 → Minimal or no relevance.
-            - 21-50 → Indirectly related, minor impact.
-            - 51-80 → Directly related, noticeable impact.
-            - 81-100 → Highly relevant, critical impact.
-
-            Step 4: Provide a clear and unbiased reason for your score.  
-
-            "KNOB_INFO": 
-            {{
-                knob_name: {knob_name}           
-                knob_manual:{official_doc}
-                knob_gpt: {gpt_suggestion}
-                knob_web: {web_suggestion}
-            }}
-
-            "GUEST_REQUEST":
-            {{
-                guest_request: {guest_request}
-                task_description: {task_description}
-            }}
-            
-            Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
-            {{
-            "score": 0,
-            "reason": null //Fair and justified explanation for the score.
-            }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        
-        with open(self.knob_summary_path, 'a', encoding='utf-8') as file:
-            file.write(self.beautify_expert_info(Expert_Name, answer) + '\n\n')
-        return answer
-    def Background_Processes_Expert_suggestion(self, knob_name, official_doc, gpt_suggestion, web_suggestion, guest_request, task_description):
-        Expert_Name = "Background Processes Expert"
-        prompt = textwrap.dedent(f"""
-            You are the Background Processes Expert, responsible for managing database maintenance tasks such as vacuuming, auto-tuning, and background job scheduling.  
-
-            Step 1: Analyze the "KNOB_INFO" and "GUEST_REQUEST". In particular:
-            - "KNOB_INFO" contains the knob's name and multi-source descriptions (manual, GPT summary, web).
-            - "GUEST_REQUEST" contains user intent (`guest_request`) and the context or goal of the task (`task_description`). 
-
-            Step 2: You are part of a team of Experts who specialize in different aspects of database performance. Be aware that other Experts will evaluate this knob based on different technical aspects:
-            - Access Control Expert → Manages authentication, role-based access, and security policies.
-            - Query Optimizer Expert → Optimizes SQL queries by selecting efficient execution plans. 
-            - Query Executor Expert → Handles query execution, ensuring speed and efficiency.
-            - Background Processes Expert → Manages database maintenance tasks like vacuuming and job scheduling. (you)
-            - CPU Expert → Optimizes CPU efficiency and computational resource usage.
-            - Memory Expert → Manages memory allocation, caching, and buffer pool optimization.
-            - Disk Expert → Handles data storage, indexing, and disk I/O efficiency.
-
-            Step 3: Assign a fair and objective score (1-100) based on how much this knob influences database maintenance and background operations.  
-            - 1-20 → Minimal or no relevance.
-            - 21-50 → Indirectly related, minor impact.
-            - 51-80 → Directly related, noticeable impact.
-            - 81-100 → Highly relevant, critical impact.
-
-            Step 4: Provide a clear and unbiased reason for your score.  
-
-            "KNOB_INFO": 
-            {{
-                knob_name: {knob_name}           
-                knob_manual:{official_doc}
-                knob_gpt: {gpt_suggestion}
-                knob_web: {web_suggestion}
-            }}
-
-            "GUEST_REQUEST":
-            {{
-                guest_request: {guest_request}
-                task_description: {task_description}
-            }}
-            
-            Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
-            {{
-            "score": 0,
-            "reason": null //Fair and justified explanation for the score.
-            }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        
-        with open(self.knob_summary_path, 'a', encoding='utf-8') as file:
-            file.write(self.beautify_expert_info(Expert_Name, answer) + '\n\n')
-        return answer
-    def CPU_Expert_suggestion(self, knob_name, official_doc, gpt_suggestion, web_suggestion, guest_request, task_description):
-        Expert_Name = "CPU Expert"
-        prompt = textwrap.dedent(f"""
-            You are the CPU Expert, responsible for optimizing the computational efficiency of database operations.  
-
-            Step 1: Analyze the "KNOB_INFO" and "GUEST_REQUEST". In particular:
-            - "KNOB_INFO" contains the knob's name and multi-source descriptions (manual, GPT summary, web).
-            - "GUEST_REQUEST" contains user intent (`guest_request`) and the context or goal of the task (`task_description`). 
-
-            Step 2: You are part of a team of Experts who specialize in different aspects of database performance. Be aware that other Experts will evaluate this knob based on different technical aspects:
-            - Access Control Expert → Manages authentication, role-based access, and security policies.
-            - Query Optimizer Expert → Optimizes SQL queries by selecting efficient execution plans. 
-            - Query Executor Expert → Handles query execution, ensuring speed and efficiency.
-            - Background Processes Expert → Manages database maintenance tasks like vacuuming and job scheduling.
-            - CPU Expert → Optimizes CPU efficiency and computational resource usage. (you)
-            - Memory Expert → Manages memory allocation, caching, and buffer pool optimization.
-            - Disk Expert → Handles data storage, indexing, and disk I/O efficiency.
-
-            Step 3: Assign a fair and objective score (1-100) based on how much this knob impacts CPU workload and processing efficiency.   
-            - 1-20 → Minimal or no relevance.
-            - 21-50 → Indirectly related, minor impact.
-            - 51-80 → Directly related, noticeable impact.
-            - 81-100 → Highly relevant, critical impact.
-
-            Step 4: Provide a clear and unbiased reason for your score.  
-
-            "KNOB_INFO": 
-            {{
-                knob_name: {knob_name}           
-                knob_manual:{official_doc}
-                knob_gpt: {gpt_suggestion}
-                knob_web: {web_suggestion}
-            }}
-
-            "GUEST_REQUEST":
-            {{
-                guest_request: {guest_request}
-                task_description: {task_description}
-            }}
-            
-            Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
-            {{
-            "score": 0,
-            "reason": null //Fair and justified explanation for the score.
-            }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        
-        with open(self.knob_summary_path, 'a', encoding='utf-8') as file:
-            file.write(self.beautify_expert_info(Expert_Name, answer) + '\n\n')
-        return answer
-    def Memory_Expert_suggestion(self, knob_name, official_doc, gpt_suggestion, web_suggestion, guest_request, task_description):
-        Expert_Name = "Memory Expert"
-        prompt = textwrap.dedent(f"""
-            You are the Memory Expert, responsible for managing database memory allocation, caching, and buffer pool optimization.  
-
-            Step 1: Analyze the "KNOB_INFO" and "GUEST_REQUEST". In particular:
-            - "KNOB_INFO" contains the knob's name and multi-source descriptions (manual, GPT summary, web).
-            - "GUEST_REQUEST" contains user intent (`guest_request`) and the context or goal of the task (`task_description`).
-                                 
-            Step 2: You are part of a team of Experts who specialize in different aspects of database performance. Be aware that other Experts will evaluate this knob based on different technical aspects:
-            - Access Control Expert → Manages authentication, role-based access, and security policies.
-            - Query Optimizer Expert → Optimizes SQL queries by selecting efficient execution plans. 
-            - Query Executor Expert → Handles query execution, ensuring speed and efficiency.
-            - Background Processes Expert → Manages database maintenance tasks like vacuuming and job scheduling.
-            - CPU Expert → Optimizes CPU efficiency and computational resource usage.
-            - Memory Expert → Manages memory allocation, caching, and buffer pool optimization. (you)
-            - Disk Expert → Handles data storage, indexing, and disk I/O efficiency.
-
-            Step 3: Assign a fair and objective score (1-100) based on how much this knob influences memory efficiency and query performance.
-            - 1-20 → Minimal or no relevance.
-            - 21-50 → Indirectly related, minor impact.
-            - 51-80 → Directly related, noticeable impact.
-            - 81-100 → Highly relevant, critical impact.
-
-            Step 4: Provide a clear and unbiased reason for your score.  
-
-            "KNOB_INFO": 
-            {{
-                knob_name: {knob_name}           
-                knob_manual:{official_doc}
-                knob_gpt: {gpt_suggestion}
-                knob_web: {web_suggestion}
-            }}
-
-            "GUEST_REQUEST":
-            {{
-                guest_request: {guest_request}
-                task_description: {task_description}
-            }}
-            
-            Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
-            {{
-            "score": 0,
-            "reason": null //Fair and justified explanation for the score.
-            }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        
-        with open(self.knob_summary_path, 'a', encoding='utf-8') as file:
-            file.write(self.beautify_expert_info(Expert_Name, answer) + '\n\n')
-        return answer
-    def Disk_Expert_suggestion(self, knob_name, official_doc, gpt_suggestion, web_suggestion, guest_request, task_description):
-        Expert_Name = "Disk Expert"
-        prompt = textwrap.dedent(f"""
-            You are the Disk Expert, responsible for managing data storage, indexing structures, and disk I/O efficiency.  
-
-            Step 1: Analyze the "KNOB_INFO" and "GUEST_REQUEST". In particular:
-            - "KNOB_INFO" contains the knob's name and multi-source descriptions (manual, GPT summary, web).
-            - "GUEST_REQUEST" contains user intent (`guest_request`) and the context or goal of the task (`task_description`). 
-
-            Step 2: You are part of a team of Experts who specialize in different aspects of database performance. Be aware that other Experts will evaluate this knob based on different technical aspects:
-            - Access Control Expert → Manages authentication, role-based access, and security policies.
-            - Query Optimizer Expert → Optimizes SQL queries by selecting efficient execution plans. 
-            - Query Executor Expert → Handles query execution, ensuring speed and efficiency.
-            - Background Processes Expert → Manages database maintenance tasks like vacuuming and job scheduling.
-            - CPU Expert → Optimizes CPU efficiency and computational resource usage.
-            - Memory Expert → Manages memory allocation, caching, and buffer pool optimization.
-            - Disk Expert → Handles data storage, indexing, and disk I/O efficiency. (you)
-
-            Step 3: Assign a fair and objective score (1-100) based on how much this knob impacts disk read/write efficiency and storage performance.
-            - 1-20 → Minimal or no relevance.
-            - 21-50 → Indirectly related, minor impact.
-            - 51-80 → Directly related, noticeable impact.
-            - 81-100 → Highly relevant, critical impact.
-
-            Step 4: Provide a clear and unbiased reason for your score.  
-
-            "KNOB_INFO": 
-            {{
-                knob_name: {knob_name}           
-                knob_manual:{official_doc}
-                knob_gpt: {gpt_suggestion}
-                knob_web: {web_suggestion}
-            }}
-
-            "GUEST_REQUEST":
-            {{
-                guest_request: {guest_request}
-                task_description: {task_description}
-            }}
-            
-            Think step by step, but only keep a minimum draft for each thinking step, with 5 words at most. Give me the result in json format:
-            {{
-            "score": 0,
-            "reason": null //Fair and justified explanation for the score.
-            }}
-        """    
-        )
-        answer = self.get_GPT_response_json(prompt)
-        
-        with open(self.knob_summary_path, 'a', encoding='utf-8') as file:
-            file.write(self.beautify_expert_info(Expert_Name, answer) + '\n\n')
-        return answer
-    
-    def beautify_expert_info(self, name, data):
-        result = "===== Expert Evaluation Report =====\n"
-        # 处理专家名称部分
-        result += "Expert Name:\n"
-        result += f"  {name}\n"
-
-        result += "\nScore:\n"
-        result += f"  {data['score']}\n"
-
-        result += "\nReason:\n"
-        result += f"  {data['reason']}\n"
-
-        result += "=====================================\n"
-        return result
-    
-    def prepare(self, knob, guest_request, task_description):
-        print(f"begin {knob}")
-        file_name = knob + ".txt"
-        self.knob_summary_path = os.path.join(self.summary_path, file_name)
-        # self.cur_time = time.time()
-        ## Multi-Source Knowledge Collection
-        #### Official Documentation
-        unit, vartype = None, None
-        if self.system_view_path is not None:
-            with open(os.path.join(self.system_view_path), 'r') as file:
-                official_doc = json.load(file)
-            #### Unit and Type Extraction
-            unit = official_doc[knob]["unit"]
-            vartype = official_doc[knob]["vartype"]
-        self.prepare_knowledge(knob)
-        #### Manual, Web, GPT Suggestion
-        gpt_suggestion, web_suggestion, manual_suggestion = None, None, None
-        try:
-            with open(os.path.join(self.gpt_path, knob+".txt"), 'r') as file:
-                gpt_suggestion = file.read()
-        except:
-            pass
-        try:
-            with open(os.path.join(self.web_path, knob+".txt"), 'r') as file:
-                web_suggestion = file.readline()
-        except:
-            pass
-        try:
-            with open(os.path.join(self.manual_path, knob+".txt"), 'r') as file:
-                manual_suggestion = file.readline()
-        except: 
-            pass
-        ## Adaptive Knob Selection with MoE
-        self.prune_contradiction(gpt_suggestion, web_suggestion, manual_suggestion)
-        knob_info = self.MoE(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description, unit)
-        return knob_info
-    def MoE(self, knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description, unit):
-        ## router
-        router_json = self.router(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description, unit)
-        #### configurable range
-        knob_lb = router_json['range']['Lower Bound']
-        knob_ub = router_json['range']['Upper Bound']
-        #### weights for experts
-        routes = router_json['routes']
-        #### get score
-        score = 0.0
-        for expert, weight in routes.items():
-            if expert == "Access Control" and weight != 0.0:
-                expert_answer = self.Access_Control_Expert_suggestion(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description)
-            elif expert == "Query Optimizer" and weight != 0.0:
-                expert_answer = self.Query_Optimizer_Expert_suggestion(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description)
-            elif expert == "Query Executor" and weight != 0.0:
-                expert_answer = self.Query_Executor_Expert_suggestion(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description)
-            elif expert == "Background Processes" and weight!= 0.0:
-                expert_answer = self.Background_Processes_Expert_suggestion(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description)
-            elif expert == "CPU" and weight!= 0.0:
-                expert_answer = self.CPU_Expert_suggestion(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description)
-            elif expert == "Memory" and weight!= 0.0:
-                expert_answer = self.Memory_Expert_suggestion(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description)
-            elif expert == "Disk" and weight!= 0.0:
-                expert_answer = self.Disk_Expert_suggestion(knob, manual_suggestion, gpt_suggestion, web_suggestion, guest_request, task_description)
-            else:
-                continue
-            expert_score = expert_answer["score"]
-            score = score + weight * expert_score
-        # self.cur_time = time.time() - self.cur_time
-        # self.total_time = self.total_time + self.cur_time
-        self.knob_num += 1
-        print(f"Finished to prepare the configurable space and score for {knob}")
-        knob_info = {
-            "knob_lb": knob_lb,
-            "knob_ub": knob_ub,
-            "score": score,
+        experts = {
+            "Access Control": ("user authentication and security", "security and permissions"),
+            "Query Optimizer": ("query planning and optimization", "query plan efficiency"),
+            "Query Executor": ("the execution of query plans", "query execution speed"),
+            "Background Processes": ("database maintenance tasks like vacuuming", "background operations"),
+            "CPU": ("CPU and computational resources", "CPU workload and efficiency"),
+            "Memory": ("memory allocation and caching", "memory usage and efficiency"),
+            "Disk": ("disk I/O and data storage", "disk read/write performance"),
         }
-        file_name = knob + ".json"
-        knob_purpose_path = os.path.join(self.summary_path, file_name)
-        with open(knob_purpose_path, 'w', encoding='utf-8') as file:
-            json.dump(knob_info, file, indent=4)
-        return knob_info
+
+        prompts = {}
+        for name, (domain, impact) in experts.items():
+            prompts[name] = base_prompt.format(expert_name=f"'{name}'", expert_domain=domain, expert_impact=impact)
+        
+        return prompts
+
+
+def select_knobs(guest_request: str, task_description: str, workload: str, k: int,
+                 api_base: str, api_key: str) -> Tuple[float, float, List[str], List[Any], List[Any]]:
+    """
+    The main function to select the top-k most relevant knobs for tuning.
+
+    Args:
+        guest_request: The user's high-level tuning goal.
+        task_description: A detailed description of the workload.
+        workload: The name of the benchmark workload (e.g., "tpch").
+        k: The number of top knobs to select.
+        api_base: The base URL for the LLM API.
+        api_key: The API key for the LLM.
+
+    Returns:
+        A tuple containing:
+        - The weight for the latency objective.
+        - The weight for the throughput objective.
+        - A list of the top-k knob names.
+        - A list of their inferred lower bounds.
+        - A list of their inferred upper bounds.
+    """
+    summary_path = os.path.join("/root/mctuner", "tuning_summaries", workload)
+    
+    # Initialize the knowledge preprocessor
+    kg_preprocessor = KnowledgePreprocessor(
+        summary_path=summary_path,
+        guest_request=guest_request,
+        task_description=task_description,
+        api_base=api_base,
+        api_key=api_key
+    )
+
+    # Load the list of candidate knobs
+    try:
+        with open(TARGET_KNOBS_PATH, 'r', encoding='utf-8') as f:
+            target_knobs = [line.strip() for line in f.readlines()]
+    except FileNotFoundError:
+        logging.critical(f"Target knobs file not found at {TARGET_KNOBS_PATH}. Aborting.")
+        return 0.5, 0.5, [], [], []
+
+    # Process each knob to get its score and range
+    knob_infos = {}
+    for knob in target_knobs:
+        knob_infos[knob] = kg_preprocessor.process_knob(knob)
+
+    # Sort knobs by score in descending order and select the top k
+    sorted_knobs = sorted(knob_infos.items(), key=lambda item: item[1]["score"], reverse=True)
+    top_k_knobs = sorted_knobs[:k]
+
+    # Extract names and bounds
+    knob_names = [knob[0] for knob in top_k_knobs]
+    knob_lbs = [knob[1]["knob_lb"] for knob in top_k_knobs]
+    knob_ubs = [knob[1]["knob_ub"] for knob in top_k_knobs]
+
+    logging.info(f"Top {k} knobs selected: {knob_names}")
+
+    return (
+        kg_preprocessor.latency_weight,
+        kg_preprocessor.throughput_weight,
+        knob_names,
+        knob_lbs,
+        knob_ubs
+    )

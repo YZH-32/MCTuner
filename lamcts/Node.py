@@ -1,185 +1,168 @@
-# Copyright (c) Facebook, Inc. and its affiliates.
-# All rights reserved.
-# This source code is licensed under the license found in the
-# LICENSE file in the root directory of this source tree.
-# 
-from .Classifier import Classifier
-import json
+"""
+This module defines the Node class for the Monte Carlo Tree Search algorithm.
+"""
 import numpy as np
 import math
-import operator
+from typing import List, Optional, Tuple, Any
+
+from .Classifier import Classifier
 
 class Node:
-    obj_counter   = 0
-    
-    def __init__(self, parent = None, dims = 0, reset_id = False, kernel_type = "rbf", gamma_type = "auto"):
-        self.dims          = dims
-        self.x_bar         = float('inf')
-        self.n             = 0
-        self.uct           = 0
-        self.classifier    = Classifier( [], self.dims, kernel_type, gamma_type )
-            
-        #insert curt into the kids of parent
-        self.parent        = parent        
-        self.kids          = [] # 0:good, 1:bad
-        
-        self.bag               = []
-        self.is_svm_splittable = False 
-        
+    """
+    Represents a single node in the Monte Carlo Tree.
+
+    Each node stores information critical for the MCTS algorithm, including its
+    visit count, average value (reward), parent-child relationships, and the
+    data samples associated with this region of the search space. It also
+    contains a classifier to split the data and guide the search.
+
+    Attributes:
+        parent (Optional[Node]): The parent node in the tree. None for the root.
+        dims (int): The dimensionality of the search space (number of knobs).
+        kernel_type (str): The kernel to be used by the SVM classifier.
+        gamma_type (str): The gamma parameter for the SVM kernel.
+        id (int): A unique identifier for the node.
+        x_bar (float): The average value (mean reward) of samples in this node.
+        n (int): The number of times this node has been visited.
+        uct (float): The Upper Confidence Bound for Trees (UCT) score.
+        classifier (Classifier): A classifier (e.g., SVM) to partition the data.
+        kids (List[Node]): A list of child nodes (typically 'good' and 'bad').
+        bag (List[Tuple[Any, float]]): A collection of samples (configurations) and their
+                                       associated values that fall into this node's region.
+        is_svm_splittable (bool): Flag indicating if the data in the bag is sufficient
+                                  and separable for an SVM split.
+    """
+    obj_counter = 0
+
+    def __init__(self, parent: Optional['Node'] = None, dims: int = 0, reset_id: bool = False,
+                 kernel_type: str = "rbf", gamma_type: str = "auto"):
+        """
+        Initializes a new Node.
+
+        Args:
+            parent: The parent of this node.
+            dims: The dimensionality of the problem space.
+            reset_id: If True, resets the global node counter.
+            kernel_type: The kernel for the internal SVM classifier.
+            gamma_type: The gamma for the internal SVM classifier.
+        """
+        self.dims = dims
+        self.x_bar = float('inf')
+        self.n = 0
+        self.uct = 0
+        self.classifier = Classifier([], self.dims, kernel_type, gamma_type)
+
+        self.parent = parent
+        self.kids: List['Node'] = []
+
+        self.bag: List[Tuple[Any, float]] = []
+        self.is_svm_splittable = False
+
         if reset_id:
             Node.obj_counter = 0
-
-        self.id            = Node.obj_counter
-                
-        #data for good and bad kids, respectively
+        self.id = Node.obj_counter
         Node.obj_counter += 1
-    
-    def update_kids(self, good_kid, bad_kid):
-        assert len(self.kids) == 0
-        self.kids.append( good_kid )
-        self.kids.append( bad_kid )
-        assert self.kids[0].classifier.get_mean() > self.kids[1].classifier.get_mean()
+
+    def update_kids(self, good_kid: 'Node', bad_kid: 'Node'):
+        """
+        Assigns child nodes to this node after a split.
+
+        Args:
+            good_kid: The node representing the more promising region of the space.
+            bad_kid: The node representing the less promising region.
+        """
+        assert len(self.kids) == 0, "Node has already been split and has children."
+        self.kids.append(good_kid)
+        self.kids.append(bad_kid)
+        # Ensure the 'good' kid has a higher mean value
+        assert self.kids[0].classifier.get_mean() > self.kids[1].classifier.get_mean(), \
+            "The 'good' kid must have a higher mean value than the 'bad' kid."
+
+    def is_good_kid(self) -> bool:
+        """Checks if this node is the 'good' child of its parent."""
+        if self.parent:
+            return self.parent.kids[0] == self
+        return False
+
+    def is_leaf(self) -> bool:
+        """Checks if this node is a leaf node (has no children)."""
+        return len(self.kids) == 0
+
+    def update_bag(self, samples: List[Tuple[Any, float]]):
+        """
+        Updates the node's data bag with new samples and re-evaluates its state.
+
+        Args:
+            samples: A list of (configuration, value) tuples.
+        """
+        if not samples:
+            return
+
+        self.bag = samples
+        self.classifier.update_samples(self.bag)
         
-    def is_good_kid(self):
-        if self.parent is not None:
-            if self.parent.kids[0] == self:
-                return True
-            else:
-                return False
-        else:
-            return False
-    
-    def is_leaf(self):
-        if len(self.kids) == 0:
-            return True
-        else:
-            return False 
-            
-    def visit(self):
-        self.n += 1
+        # A node is splittable only if it has enough samples for the SVM to work.
+        self.is_svm_splittable = self.classifier.is_splittable_svm() if len(self.bag) > 2 else False
         
-    def print_bag(self):
-        sorted_bag = sorted(self.bag.items(), key=operator.itemgetter(1))
-        print("BAG"+"#"*10)
-        for item in sorted_bag:
-            print(item[0],"==>", item[1])            
-        print("BAG"+"#"*10)
-        print('\n')
-        
-    def update_bag(self, samples):
-        assert len(samples) > 0
-        
-        self.bag.clear()
-        self.bag.extend( samples )
-        self.classifier.update_samples( self.bag )
-        if len(self.bag) <= 2:
-            self.is_svm_splittable = False
-        else:
-            self.is_svm_splittable = self.classifier.is_splittable_svm()
-        self.x_bar             = self.classifier.get_mean()
-        self.n                 = len( self.bag )
-        
+        self.x_bar = self.classifier.get_mean()
+        self.n = len(self.bag)
+
     def clear_data(self):
+        """Removes all samples from the node's bag."""
         self.bag.clear()
-    
-    def get_name(self):
-        # state is a list of jsons
-        return "node" + str(self.id)
-    
-    def pad_str_to_8chars(self, ins, total):
-        if len(ins) <= total:
-            ins += ' '*(total - len(ins) )
-            return ins
-        else:
-            return ins[0:total]
-            
-    def get_rand_sample_from_bag(self):
-        if len( self.bag ) > 0:
-            upeer_boundary = len(list(self.bag))
-            rand_idx = np.random.randint(0, upeer_boundary)
-            return self.bag[rand_idx][0]
-        else:
-            return None
-            
-    def get_parent_str(self):
-        return self.parent.get_name()
-            
-    def propose_samples_bo(self, num_samples, path, lb, ub, samples):
-        proposed_X = self.classifier.propose_samples_bo(num_samples, path, lb, ub, samples)
-        return proposed_X
-        
-    def propose_samples_turbo(self, num_samples, path, func):
-        proposed_X, fX = self.classifier.propose_samples_turbo(num_samples, path, func)
-        return proposed_X, fX
 
-    def propose_samples_rand(self, num_samples):
-        assert num_samples > 0
-        samples = self.classifier.propose_samples_rand(num_samples)
-        return samples
-    
-    def __str__(self):
-        name   = self.get_name()
-        name   = self.pad_str_to_8chars(name, 7)
-        name  += ( self.pad_str_to_8chars( 'is good:' + str(self.is_good_kid() ), 15 ) )
-        name  += ( self.pad_str_to_8chars( 'is leaf:' + str(self.is_leaf() ), 15 ) )
-        
-        val    = 0
-        name  += ( self.pad_str_to_8chars( ' val:{0:.4f}   '.format(round(self.get_xbar(), 3) ), 20 ) )
-        name  += ( self.pad_str_to_8chars( ' uct:{0:.4f}   '.format(round(self.get_uct(), 3) ), 20 ) )
+    def get_name(self) -> str:
+        """Returns a unique string identifier for the node."""
+        return f"node{self.id}"
 
-        name  += self.pad_str_to_8chars( 'sp/n:'+ str(len(self.bag))+"/"+str(self.n), 15 )
-        upper_bound = np.around( np.max(self.classifier.X, axis = 0), decimals=2 )
-        lower_bound = np.around( np.min(self.classifier.X, axis = 0), decimals=2 )
-        boundary    = ''
-        for idx in range(0, self.dims):
-            boundary += str(lower_bound[idx])+'>'+str(upper_bound[idx])+' '
-            
-        #name  += ( self.pad_str_to_8chars( 'bound:' + boundary, 60 ) )
+    def get_uct(self, cp: float = 1.0) -> float:
+        """
+        Calculates the Upper Confidence Bound for Trees (UCT) score.
 
-        parent = '----'
-        if self.parent is not None:
-            parent = self.parent.get_name()
-        parent = self.pad_str_to_8chars(parent, 10)
-        
-        name += (' parent:' + parent)
-        
-        kids = ''
-        kid  = ''
-        for k in self.kids:
-            kid   = self.pad_str_to_8chars( k.get_name(), 10 )
-            kids += kid
-        name  += (' kids:' + kids)
-        
-        return name
-    
+        This score balances exploration and exploitation. It's high for nodes with
+        a high average reward (exploitation) and for nodes that have been visited
+        less frequently (exploration).
 
-    def get_uct(self, Cp = 10 ):
-        if self.parent == None:
+        Args:
+            cp: The exploration constant. A higher value encourages more exploration.
+
+        Returns:
+            The UCT score for this node.
+        """
+        if self.parent is None or self.n == 0:
             return float('inf')
-        if self.n == 0:
-            return float('inf')
-        return self.x_bar + 2*Cp*math.sqrt( 2* np.power(self.parent.n, 0.5) / self.n )
-    
-    def get_xbar(self):
-        return self.x_bar
-
-    def get_n(self):
-        return self.n
         
-    def train_and_split(self):
-        assert len(self.bag) >= 2
+        # Standard UCB1 formula
+        exploration_term = 2 * cp * math.sqrt(2 * math.log(self.parent.n) / self.n)
+        return self.x_bar + exploration_term
+
+    def train_and_split(self) -> Tuple[List[Tuple[Any, float]], List[Tuple[Any, float]]]:
+        """
+        Trains the internal SVM classifier and splits the node's data bag.
+
+        Returns:
+            A tuple containing two lists of samples: (good_kid_data, bad_kid_data).
+        """
+        assert len(self.bag) >= 2, "Not enough samples to perform a split."
         self.classifier.update_samples(self.bag)
         good_kid_data, bad_kid_data = self.classifier.split_data()
-        assert len( good_kid_data ) + len( bad_kid_data ) ==  len( self.bag )
+        
+        assert len(good_kid_data) + len(bad_kid_data) == len(self.bag), \
+            "Data loss occurred during split."
         return good_kid_data, bad_kid_data
 
-    def plot_samples_and_boundary(self, func):
-        name = self.get_name() + ".pdf"
-        self.classifier.plot_samples_and_boundary(func, name)
+    def __str__(self) -> str:
+        """Provides a developer-friendly string representation of the node."""
+        parent_name = self.parent.get_name() if self.parent else '----'
+        kid_names = ' '.join([k.get_name() for k in self.kids]) if self.kids else 'None'
 
-    def sample_arch(self):
-        if len(self.bag) == 0:
-            return None
-        net_str = np.random.choice( list(self.bag.keys() ) )
-        del self.bag[net_str]
-        return json.loads(net_str )
+        return (
+            f"Node(id={self.id}, "
+            f"is_leaf={self.is_leaf()}, "
+            f"val={self.x_bar:.4f}, "
+            f"uct={self.get_uct():.4f}, "
+            f"samples={len(self.bag)}, "
+            f"visits={self.n}, "
+            f"parent='{parent_name}', "
+            f"kids='{kid_names}')"
+        )

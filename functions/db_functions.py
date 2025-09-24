@@ -1,134 +1,234 @@
-from configparser import ConfigParser
-from dbms.postgres import PgDBMS
-from dbms.mysql import  MysqlDBMS
-from config_recommender.workload_runner import BenchbaseRunner
-import threading
-import numpy as np
-import gym
+"""
+This module provides utility functions for interacting with a database management
+system (DBMS) during the tuning process. It encapsulates common operations like
+applying configurations and fetching metrics.
+"""
+import logging
 import json
 import os
-import math
+import numpy as np
+from typing import Dict, Any, List, Tuple
 
-class tracker:
-    def __init__(self, foldername):
-        self.counter   = 0
-        self.results   = []
-        self.current   = []
-        self.worst   = []
-        self.curt_best = float("inf")
-        self.curt_worst = -float("inf")
-        self.foldername = foldername
+# Configure logging
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+class PerformanceTracker:
+    """
+    Tracks and logs performance metrics during a tuning session.
+
+    This class records the performance (e.g., latency, throughput) of each evaluated
+    configuration, keeping track of the best and worst results seen so far. It
+    periodically dumps the trace to a file for analysis.
+
+    Attributes:
+        folder_name (str): The directory where results will be saved.
+        best_value (float): The best (lowest) objective value found so far.
+        worst_value (float): The worst (highest) objective value found so far.
+        results_trace (List[float]): A trace of the best value over iterations.
+        current_trace (List[float]): A trace of the value at each iteration.
+        worst_trace (List[float]): A trace of the worst value over iterations.
+    """
+    def __init__(self, folder_name: str):
+        """
+        Initializes the PerformanceTracker.
+
+        Args:
+            folder_name: The name of the directory to store result files.
+        """
+        self.folder_name = folder_name
+        self.best_value = float("inf")
+        self.worst_value = -float("inf")
+        
+        self.results_trace: List[float] = []
+        self.current_trace: List[float] = []
+        self.worst_trace: List[float] = []
+
         try:
-            os.mkdir(foldername)
-        except OSError:
-            print ("Creation of the directory %s failed" % foldername)
-        else:
-            print ("Successfully created the directory %s " % foldername)
-    def dump_trace(self):
-        trace_path = self.foldername + '/result' + str(len(self.results))
-        try:
-            with open(trace_path, "a") as f:
-                f.write("# Results data:\n")
-                results_str = json.dumps(self.results, indent=4)
-                f.write(results_str + '\n\n')
+            os.makedirs(self.folder_name, exist_ok=True)
+            logging.info(f"PerformanceTracker created. Results will be saved in '{self.folder_name}'.")
+        except OSError as e:
+            logging.error(f"Failed to create directory {self.folder_name}: {e}")
 
-                f.write("# Current data:\n")
-                current_str = json.dumps(self.current, indent=4)
-                f.write(current_str + '\n\n')
+    def track(self, value: float):
+        """
+        Records a new performance value and updates the traces.
 
-                f.write("# Worst data:\n")
-                worst_str = json.dumps(self.worst, indent=4)
-                f.write(worst_str + '\n\n')
-        except Exception as e:
-            print(f"Error writing to file: {e}")   
-    def track(self, result):
-        if result < self.curt_best:
-            self.curt_best = result
-        if result > self.curt_worst:
-            self.curt_worst = result
-        self.results.append(self.curt_best)
-        self.worst.append(self.curt_worst)
-        self.current.append(result)
-        if len(self.results) % 10 == 0:
+        Args:
+            value: The performance metric from the latest trial.
+        """
+        if value < self.best_value:
+            self.best_value = value
+        if value > self.worst_value:
+            self.worst_value = value
+            
+        self.results_trace.append(self.best_value)
+        self.worst_trace.append(self.worst_value)
+        self.current_trace.append(value)
+
+        # Periodically save the traces to a file
+        if len(self.results_trace) % 10 == 0:
             self.dump_trace()
 
-class Db:
-    def __init__(self, dbms, latency, throughput, knob_names, workload):
-        self.latency = latency
-        self.throughput = throughput
-        self.knobs_select = knob_names
-        self.workload = workload
-        self.tracker = tracker(workload + ' result')
-
-        ## Hyper-parameter for MCTS
-        self.Cp        = 1
-        self.leaf_size = 5 
-        self.ninits    = 10 
-        self.kernel_type = "rbf" 
-        self.gamma_type  = "auto"
-        self.dbms = dbms
-
-        # Initialization
-        self.summary_path = "./tuning_result"
-        self.counter = 0
-        self.initialize()
+    def dump_trace(self):
+        """Saves the current performance traces to a JSON file."""
+        trace_path = os.path.join(self.folder_name, f'result_trace_{len(self.results_trace)}.json')
+        logging.info(f"Dumping performance trace to {trace_path}")
         
-
-    def initialize(self):
-        print("Test the result in default conf")
-        dbms = self.dbms
-        print(f"--- Restore the dbms to default configuration ---")
-        dbms.reset_config()
-        dbms.reconfigure()
+        trace_data = {
+            "best_value_trace": self.results_trace,
+            "current_value_trace": self.current_trace,
+            "worst_value_trace": self.worst_trace,
+        }
+        
         try:
-            print("Begin to run benchbase...")
-            runner = BenchbaseRunner(dbms=dbms, test=self.workload, target_path=self.summary_path)
-            runner.clear_summary_dir()
-            t = threading.Thread(target=runner.run_benchmark)
-            t.start()
-            t.join()
-            default_latency = runner.get_95_latency()
-            default_throughput = runner.get_throughput()
+            with open(trace_path, "w") as f:
+                json.dump(trace_data, f, indent=4)
+        except IOError as e:
+            logging.error(f"Error writing trace to file {trace_path}: {e}")
 
-        except Exception as e:
-            print(f'Exception for tpch: {e}')
+class ObjectiveFunction:
+    """
+    Represents the objective function for the database tuning task.
 
-        self.default_latency = default_latency
-        self.default_throughput = default_throughput
+    This class acts as a callable that takes a configuration, applies it to the
+    database, runs a benchmark, and returns a single performance score to be
+    minimized. It handles the entire end-to-end process for one evaluation trial.
 
-    def __call__(self, x):
-        self.counter = self.counter + 1
-        print(f"Tuning round {self.counter} ...")
-        dbms = self.dbms
-        print(f"--- Restore the dbms to default configuration ---")
-        dbms.reset_config()
-        dbms.reconfigure()
+    Attributes:
+        dbms: An instance of a DBMS controller (e.g., PgDBMS).
+        latency_weight (float): The weight for the latency component of the objective.
+        throughput_weight (float): The weight for the throughput component.
+        selected_knobs (List[str]): The names of the knobs being tuned.
+        workload (str): The name of the benchmark workload to run.
+        tracker (PerformanceTracker): An object to track performance over time.
+        default_latency (float): The latency of the default configuration.
+        default_throughput (float): The throughput of the default configuration.
+    """
+    def __init__(self, dbms, latency_weight: float, throughput_weight: float,
+                 knob_names: List[str], workload: str):
+        """
+        Initializes the ObjectiveFunction.
+
+        Args:
+            dbms: The DBMS controller object.
+            latency_weight: The weight for latency in the objective function.
+            throughput_weight: The weight for throughput in the objective function.
+            knob_names: The list of knobs to be tuned.
+            workload: The benchmark workload name.
+        """
+        self.dbms = dbms
+        self.latency_weight = latency_weight
+        self.throughput_weight = throughput_weight
+        self.selected_knobs = knob_names
+        self.workload = workload
+        self.tracker = PerformanceTracker(f"{workload}_results")
+        
+        self.tuning_summary_path = "./tuning_summary"
+        self.trial_counter = 0
+        
+        # Benchmark the default configuration to establish a baseline
+        self.default_latency, self.default_throughput = self._benchmark_default_config()
+
+    def _benchmark_default_config(self) -> Tuple[float, float]:
+        """Runs the benchmark on the default DB configuration to get a baseline."""
+        logging.info("Benchmarking default configuration to establish a baseline...")
+        self.dbms.reset_config()
+        self.dbms.reconfigure()
+        
         try:
-            print(f"--- knob setting procedure ---")
-            idx = 0
-            for knob in self.knobs_select:
-                dbms.set_knob(knob, x[idx])
-                idx += 1
-            dbms.reconfigure()
-            print("Begin to run benchbase...")
-            runner = BenchbaseRunner(dbms=dbms, test=self.workload, target_path=self.summary_path)
-            runner.clear_summary_dir()
-            t = threading.Thread(target=runner.run_benchmark)
-            t.start()
-            t.join()
-            print("Benchbase finished.")
+            runner = self._create_workload_runner()
+            runner.run_benchmark()
             latency = runner.get_95_latency()
             throughput = runner.get_throughput()
-            feature = self.get_purpose(latency,throughput)
+            logging.info(f"Default performance: Latency={latency:.2f}ms, Throughput={throughput:.2f} tps")
+            return latency, throughput
         except Exception as e:
-            print(f'Exception for tpch: {e}')
-        self.tracker.track(feature)  
-        return feature
-    
-    def get_purpose(self, latency, throughput):
-        if self.latency == 1.0:
-            return latency
-        elif self.throughput == 1.0:
-            return -throughput
-        else:
-            return self.latency * (self.default_latency-latency)/self.default_latency + self.throughput * (throughput-self.default_throughput)/self.default_throughput
+            logging.critical(f"Failed to benchmark default configuration: {e}")
+            # Exit or return a failure state if the baseline can't be established
+            raise
+
+    def _create_workload_runner(self):
+        """Factory method to create a workload runner instance."""
+        # This import is here to avoid circular dependency issues if workload_runner
+        # were to ever need functions from this module.
+        from config_recommender.workload_runner import BenchbaseRunner
+        return BenchbaseRunner(dbms=self.dbms, test=self.workload, target_path=self.tuning_summary_path)
+
+    def __call__(self, config_vector: np.ndarray) -> float:
+        """
+        Evaluates a given configuration vector.
+
+        This method applies the configuration, runs the benchmark, calculates the
+        objective score, and tracks the result.
+
+        Args:
+            config_vector: A numpy array of knob values.
+
+        Returns:
+            The calculated performance score (lower is better).
+        """
+        self.trial_counter += 1
+        logging.info(f"\n--- Starting Trial {self.trial_counter} ---")
+        
+        # Map the vector to a dictionary of knob names and values
+        config_dict = dict(zip(self.selected_knobs, config_vector))
+        logging.info(f"Applying configuration: {config_dict}")
+
+        # Apply the new configuration
+        self.dbms.reset_config() # Start from default to ensure a clean slate
+        for knob, value in config_dict.items():
+            self.dbms.set_knob(knob, value)
+        
+        if not self.dbms.reconfigure():
+            logging.error("Failed to reconfigure DBMS. Returning worst possible score.")
+            return float('inf')
+
+        # Run the benchmark
+        try:
+            runner = self._create_workload_runner()
+            runner.run_benchmark()
+            latency = runner.get_95_latency()
+            throughput = runner.get_throughput()
+            logging.info(f"Trial {self.trial_counter} Result: Latency={latency:.2f}ms, Throughput={throughput:.2f} tps")
+        except Exception as e:
+            logging.error(f"Benchmark run failed for trial {self.trial_counter}: {e}")
+            return float('inf') # Return a high value to penalize failure
+
+        # Calculate the objective score
+        score = self._calculate_objective(latency, throughput)
+        logging.info(f"Trial {self.trial_counter} Objective Score: {score:.4f}")
+        
+        # Track the performance
+        self.tracker.track(score)
+        
+        return score
+
+    def _calculate_objective(self, latency: float, throughput: float) -> float:
+        """
+        Calculates a normalized, weighted score from latency and throughput.
+        The goal is to minimize this score.
+
+        Args:
+            latency: The measured 95th percentile latency.
+            throughput: The measured throughput.
+
+        Returns:
+            A single float representing the performance score.
+        """
+        # Normalize metrics relative to the default performance
+        # Latency: lower is better. Normalized improvement is (default - current) / default.
+        # We want to minimize the objective, so we use (current - default)
+        norm_latency = (latency - self.default_latency) / self.default_latency
+        
+        # Throughput: higher is better. Normalized improvement is (current - default) / default.
+        # To fit the minimization framework, we take the negative of this.
+        norm_throughput = -(throughput - self.default_throughput) / self.default_throughput
+
+        # Combine with weights.
+        # If a weight is 1.0, we only consider that metric.
+        if self.latency_weight == 1.0:
+            return norm_latency
+        if self.throughput_weight == 1.0:
+            return norm_throughput
+        
+        return (self.latency_weight * norm_latency) + (self.throughput_weight * norm_throughput)
